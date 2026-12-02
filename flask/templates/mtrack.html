@@ -19,6 +19,7 @@
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v={{ static_version }}" />
 
     <script src="{{ url_for('static', filename='scripts.js') }}?v={{ static_version }}" defer></script>
+    <script src="{{ url_for('static', filename='search-sync.js') }}?v={{ static_version }}" defer></script>
   </head>
 
   <body>
@@ -63,7 +64,13 @@
           </button>
         </form>
 
-        <a class="theme-toggle" href="/classic" title="Switch to the classic site">
+        <a
+          class="theme-toggle"
+          id="uiToggle"
+          href="/classic"
+          data-target="/classic"
+          title="Switch to the classic site"
+        >
           No AI Version of M-Track
         </a>
       </div>

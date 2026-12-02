@@ -6,6 +6,7 @@ Logs/routes.log
 
 # Python
 __pycache__/
+.mtrack/__pycache__/
 *.py[cod]
 .venv/
 venv/

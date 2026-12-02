@@ -29,6 +29,7 @@
     <link rel="stylesheet" href="{{ url_for('static', filename='classic/runeCategories.css') }}?v={{ static_version }}" />
 
     <script src="{{ url_for('static', filename='classic/scripts.js') }}?v={{ static_version }}"></script>
+    <script src="{{ url_for('static', filename='search-sync.js') }}?v={{ static_version }}" defer></script>
 
     <title>M-Track</title>
   </head>
@@ -40,7 +41,7 @@
       <div class="container" style="min-width: auto !important; max-width: none !important;">
         <div class="navbar-nav" style="flex-direction: row; width: 100%; align-items: center;">
           <a href="/classic" class="nav-link navbar-brand" style="font-size: xx-large;">M-Tracker</a>
-          <a href="/" class="nav-link" style="margin-left: auto;" title="Switch to the modern site">AI Assisted Version of M-Track</a>
+          <a id="uiToggle" href="/" data-target="/" class="nav-link" style="margin-left: auto;" title="Switch to the modern site">AI Assisted Version of M-Track</a>
         </div>
       </div>
     </nav>
