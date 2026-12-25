@@ -1,8 +1,13 @@
-from flask import Flask, render_template, request, jsonify, send_from_directory
+from flask import Flask, render_template, request, jsonify, send_from_directory, redirect
+from urllib.parse import unquote
 import json
 import os
 import sys
+import time
+import math
+import threading
 import logging
+from collections import deque
 from configparser import ConfigParser
 from os.path import abspath, dirname
 
@@ -42,6 +47,143 @@ def injectStaticAssetVersion():
     return {'static_version': staticAssetVersion()}
 
 ALLOWED_REGIONS = {"na1", "euw1", "eun1"}
+REGION_SLUGS = {"na": "na1", "euw": "euw1", "eune": "eun1"}
+
+LIVE_GAME_CACHE_TTL = 20
+_LIVE_GAME_CACHE = {}
+
+QUEUE_LABELS = {
+    400: "Normal Draft",
+    420: "Ranked Solo/Duo",
+    430: "Normal Blind",
+    440: "Ranked Flex",
+    450: "ARAM",
+    490: "Quickplay",
+    700: "Clash",
+    1700: "Arena",
+}
+
+# ==================================================================
+# Level 1 in-memory rate limiting & Riot API quota protection
+# (single-process, thread-safe; no Redis/external service required)
+# ==================================================================
+
+def _envInt(name, default):
+    try:
+        return max(1, int(os.environ.get(name, default)))
+    except (TypeError, ValueError):
+        return default
+
+
+RL_HEAVY_PER_MIN = _envInt("MTRACK_RL_HEAVY_PER_MIN", 10)
+RL_LIGHT_PER_MIN = _envInt("MTRACK_RL_LIGHT_PER_MIN", 30)
+REFRESH_COOLDOWN_SEC = _envInt("MTRACK_REFRESH_COOLDOWN_SEC", 45)
+LIVE_FORCE_COOLDOWN_SEC = 15
+GLOBAL_RIOT_BUDGET_2M = _envInt("MTRACK_GLOBAL_RIOT_BUDGET_2M", 90)
+
+
+class SlidingWindowLimiter:
+    """Thread-safe per-key sliding-window request/cost limiter."""
+
+    def __init__(self, maxUnits, windowSec):
+        self.maxUnits = maxUnits
+        self.windowSec = windowSec
+        self._lock = threading.Lock()
+        self._buckets = {}
+        self._lastPrune = time.monotonic()
+
+    def _prune(self, now):
+        cutoff = now - self.windowSec
+        staleKeys = [k for k, q in self._buckets.items() if not q or q[-1][0] <= cutoff]
+        for k in staleKeys:
+            del self._buckets[k]
+        self._lastPrune = now
+
+    def checkAndConsume(self, key, cost=1):
+        now = time.monotonic()
+        cutoff = now - self.windowSec
+        with self._lock:
+            if (now - self._lastPrune) > self.windowSec * 2:
+                self._prune(now)
+
+            q = self._buckets.get(key)
+            if q is None:
+                q = deque()
+                self._buckets[key] = q
+
+            while q and q[0][0] <= cutoff:
+                q.popleft()
+
+            used = sum(amount for _, amount in q)
+            if used + cost > self.maxUnits:
+                retryAfter = max(1, math.ceil((q[0][0] + self.windowSec) - now)) if q else self.windowSec
+                return False, retryAfter
+
+            q.append((now, cost))
+            return True, 0
+
+
+class CooldownTracker:
+    """Thread-safe per-key cooldown gate (e.g., per-player Refresh cooldown)."""
+
+    def __init__(self, cooldownSec):
+        self.cooldownSec = cooldownSec
+        self._lock = threading.Lock()
+        self._lastSeen = {}
+
+    def check(self, key):
+        now = time.monotonic()
+        with self._lock:
+            prev = self._lastSeen.get(key)
+            if prev is not None and (now - prev) < self.cooldownSec:
+                return False, max(1, math.ceil(self.cooldownSec - (now - prev)))
+            return True, 0
+
+    def mark(self, key):
+        now = time.monotonic()
+        with self._lock:
+            if len(self._lastSeen) > 5000:
+                cutoff = now - self.cooldownSec
+                self._lastSeen = {k: ts for k, ts in self._lastSeen.items() if ts > cutoff}
+            self._lastSeen[key] = now
+
+
+_heavyLimiter = SlidingWindowLimiter(RL_HEAVY_PER_MIN, 60)
+_lightLimiter = SlidingWindowLimiter(RL_LIGHT_PER_MIN, 60)
+_globalBudget = SlidingWindowLimiter(GLOBAL_RIOT_BUDGET_2M, 120)
+_refreshCooldown = CooldownTracker(REFRESH_COOLDOWN_SEC)
+_liveForceCooldown = CooldownTracker(LIVE_FORCE_COOLDOWN_SEC)
+
+
+def getClientIp():
+    # Trust X-Forwarded-For only when explicitly behind a configured reverse proxy.
+    if os.environ.get("MTRACK_TRUST_PROXY") == "1":
+        forwarded = request.headers.get("X-Forwarded-For", "")
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+    return request.remote_addr or "unknown"
+
+
+def rateLimitResponse(message, retryAfter):
+    resp = jsonify({"error": message, "retryAfter": retryAfter})
+    resp.status_code = 429
+    resp.headers["Retry-After"] = str(retryAfter)
+    return resp
+
+
+def enforceIpLimit(bucketName, heavy=False):
+    limiter = _heavyLimiter if heavy else _lightLimiter
+    allowed, retryAfter = limiter.checkAndConsume((bucketName, getClientIp()), 1)
+    if not allowed:
+        return rateLimitResponse(
+            f"Too many requests. Please wait {retryAfter}s and try again.",
+            retryAfter,
+        )
+    return None
+
+
+def consumeGlobalBudget(cost=1):
+    return _globalBudget.checkAndConsume("global", cost)
 
 # Shared request validation so a malformed body returns 400 instead of a 500.
 def getRequestJSON(requiredKeys):
@@ -87,13 +229,20 @@ def clientRankFromRow(rankRow):
     if tier == "UNRANKED":
         return {"tier": "UNRANKED"}
 
-    return {
+    result = {
         "tier": tier,
         "rank": str(rankRow.get("rank") or "").upper(),
         "leaguePoints": safeInt(rankRow.get("leaguePoints")),
         "wins": safeInt(rankRow.get("wins")),
         "losses": safeInt(rankRow.get("losses")),
     }
+    if "hotStreak" in rankRow:
+        result["hotStreak"] = bool(rankRow.get("hotStreak"))
+    else:
+        flags = getCachedRankFlags(rankRow.get("encryptedPUUID"))
+        if "hotStreak" in flags:
+            result["hotStreak"] = flags["hotStreak"]
+    return result
 
 
 def enrichGameData(gameData):
@@ -186,7 +335,38 @@ logging.basicConfig(level=logging.INFO, filename=logPath, encoding='utf-8')
 
 @app.route('/', methods=['GET'])
 def homePage():
-    return render_template('mtrack.html')
+    return render_template(
+        'mtrack.html',
+        initial_riot_id='',
+        initial_region='',
+        page_title='M-Track — Match History',
+    )
+
+
+@app.route('/summoners/<region>/<path:slug>', methods=['GET'])
+def summonerPage(region, slug):
+    regionKey = str(region or '').strip().lower()
+    regionCode = REGION_SLUGS.get(regionKey)
+    if not regionCode:
+        return redirect('/')
+
+    decoded = unquote(str(slug or '')).strip()
+    if '-' not in decoded:
+        return redirect('/')
+
+    gameName, tagLine = decoded.rsplit('-', 1)
+    gameName = gameName.strip()
+    tagLine = tagLine.strip()
+    if not gameName or not tagLine:
+        return redirect('/')
+
+    riotID = f"{gameName}#{tagLine}"
+    return render_template(
+        'mtrack.html',
+        initial_riot_id=riotID,
+        initial_region=regionCode,
+        page_title=f"{riotID} — M-Track",
+    )
 
 
 @app.route('/classic', methods=['GET'])
@@ -199,6 +379,10 @@ def classicPage():
 # Main search function associated with the websites searchbar.
 @app.route('/showMore', methods=['POST'])
 def showMore():
+    limitError = enforceIpLimit("showMore", heavy=True)
+    if limitError:
+        return limitError
+
     # Takes input name from request body
     # Splits riotID and loads it into variables for use later
     payload, error = getRequestJSON(["searchedUser", "excludeGameIDs", "regionSelect"])
@@ -218,6 +402,12 @@ def showMore():
     # unknown Riot ID, it does not raise TypeError.
     riotIDPuuid = fetchFromRiotIDDB(riotID)
     if not riotIDPuuid:
+        allowed, retryAfter = consumeGlobalBudget(1)
+        if not allowed:
+            return rateLimitResponse(
+                f"Riot API budget temporarily busy — try again in {retryAfter}s.",
+                retryAfter,
+            )
         riotIDPuuid = queryRiotIDInfo(riotGameName, riotTagLine, regionSelect, RIOTAPIKEY)
         if not riotIDPuuid:
             return jsonify({"error": "Summoner not found."}), 404
@@ -231,6 +421,12 @@ def showMore():
     
     
     if len(gameData) < 1:
+        allowed, retryAfter = consumeGlobalBudget(21)
+        if not allowed:
+            return rateLimitResponse(
+                f"Riot API budget temporarily busy — try again in {retryAfter}s.",
+                retryAfter,
+            )
         mtrack(riotID, riotIDPuuid, regionSelect, RIOTAPIKEY, 20, startPosition)
         gameData = fetchFromMatchHistoryDB(riotID, 20, startPosition)
 
@@ -274,6 +470,10 @@ def showMore():
 # Main search function associated with the websites searchbar.
 @app.route('/summonerSearch', methods=['POST'])
 def summonerSearch():
+    limitError = enforceIpLimit("summonerSearch", heavy=True)
+    if limitError:
+        return limitError
+
     #logging.info(f"Connection incoming from - {request.remote_addr} to /matchHistory")
 
     # Takes input name from request body
@@ -290,6 +490,12 @@ def summonerSearch():
     
     riotIDPuuid = fetchFromRiotIDDB(riotID)
     if not riotIDPuuid:
+        allowed, retryAfter = consumeGlobalBudget(1)
+        if not allowed:
+            return rateLimitResponse(
+                f"Riot API budget temporarily busy — try again in {retryAfter}s.",
+                retryAfter,
+            )
         riotIDPuuid = queryRiotIDInfo(riotGameName, riotTagLine, regionSelect, RIOTAPIKEY)
         if not riotIDPuuid:
             return jsonify({"error": "Summoner not found."}), 404
@@ -301,6 +507,12 @@ def summonerSearch():
 
     # If there is no pre-existing data it will run mtrack(get new data) and then pull it from the database
     if len(gameData) < 1:
+        allowed, retryAfter = consumeGlobalBudget(21)
+        if not allowed:
+            return rateLimitResponse(
+                f"Riot API budget temporarily busy — try again in {retryAfter}s.",
+                retryAfter,
+            )
         mtrack(riotID, riotIDPuuid, regionSelect, RIOTAPIKEY, 20)
         gameData = fetchFromMatchHistoryDB(riotID, 20)
 
@@ -342,7 +554,10 @@ def summonerSearch():
 # Endpoint hit when the update button is hit on the match history page
 @app.route('/getHistory', methods=['POST'])
 def getHistory():
-    
+    limitError = enforceIpLimit("getHistory", heavy=True)
+    if limitError:
+        return limitError
+
     # Takes input name from request body
     # Splits riotID and loads it into variables for use later
     payload, error = getRequestJSON(["riotID", "regionSelect"])
@@ -359,11 +574,33 @@ def getHistory():
 
     riotIDPuuid = fetchFromRiotIDDB(riotID)
     if not riotIDPuuid:
+        allowed, retryAfter = consumeGlobalBudget(1)
+        if not allowed:
+            return rateLimitResponse(
+                f"Riot API budget temporarily busy — try again in {retryAfter}s.",
+                retryAfter,
+            )
         riotIDPuuid = queryRiotIDInfo(riotGameName, riotTagLine, regionSelect, RIOTAPIKEY)
         if not riotIDPuuid:
             return jsonify({"error": "Summoner not found."}), 404
         insertDatabaseRiotID(riotID, riotIDPuuid)
-    
+
+    cooldownKey = (regionSelect, riotIDPuuid)
+    canRefresh, retryAfter = _refreshCooldown.check(cooldownKey)
+    if not canRefresh:
+        return rateLimitResponse(
+            f"Recently updated — try refreshing again in {retryAfter}s.",
+            retryAfter,
+        )
+
+    allowed, retryAfter = consumeGlobalBudget(22)
+    if not allowed:
+        return rateLimitResponse(
+            f"Riot API budget temporarily busy — try again in {retryAfter}s.",
+            retryAfter,
+        )
+    _refreshCooldown.mark(cooldownKey)
+
     # When the update button is pressed it will requery the ranked data associated with the account to update the database
     queryRankedInfo(riotIDPuuid, regionSelect, riotID, RIOTAPIKEY)
     
@@ -405,6 +642,10 @@ def getHistory():
 
 @app.route('/getRank', methods=['POST'])
 def getRank():
+    limitError = enforceIpLimit("getRank", heavy=False)
+    if limitError:
+        return limitError
+
     payload, error = getRequestJSON(["riotID", "regionSelect"])
     if error:
         return error
@@ -419,13 +660,21 @@ def getRank():
 
     riotIDPuuid = fetchFromRiotIDDB(riotID)
     if not riotIDPuuid:
+        allowed, retryAfter = consumeGlobalBudget(1)
+        if not allowed:
+            return rateLimitResponse(
+                f"Riot API budget temporarily busy — try again in {retryAfter}s.",
+                retryAfter,
+            )
         riotIDPuuid = queryRiotIDInfo(riotGameName, riotTagLine, regionSelect, RIOTAPIKEY)
         if not riotIDPuuid:
             return jsonify({"error": "Summoner not found."}), 404
         insertDatabaseRiotID(riotID, riotIDPuuid)
 
-    # Always refresh before returning so the rank card is never stale.
-    queryRankedInfo(riotIDPuuid, regionSelect, riotID, RIOTAPIKEY)
+    allowed, retryAfter = consumeGlobalBudget(1)
+    if allowed:
+        # Always refresh before returning when budget allows so the rank card stays current.
+        queryRankedInfo(riotIDPuuid, regionSelect, riotID, RIOTAPIKEY)
     summonerRankDict = fetchFromSummonerRankedInfoDB(riotIDPuuid)
 
     if not summonerRankDict or rankIsUnranked(summonerRankDict):
@@ -437,6 +686,10 @@ def getRank():
 
 @app.route('/updateRank', methods=['POST'])
 def updateRank():
+    limitError = enforceIpLimit("updateRank", heavy=False)
+    if limitError:
+        return limitError
+
     payload, error = getRequestJSON(["riotID", "regionSelect"])
     if error:
         return error
@@ -449,12 +702,20 @@ def updateRank():
 
     riotIDPuuid = fetchFromRiotIDDB(riotID)
     if not riotIDPuuid:
+        allowed, retryAfter = consumeGlobalBudget(1)
+        if not allowed:
+            return rateLimitResponse(
+                f"Riot API budget temporarily busy — try again in {retryAfter}s.",
+                retryAfter,
+            )
         riotIDPuuid = queryRiotIDInfo(riotGameName, riotTagLine, regionSelect, RIOTAPIKEY)
         if not riotIDPuuid:
             return jsonify({"error": "Summoner not found."}), 404
         insertDatabaseRiotID(riotID, riotIDPuuid)
 
-    queryRankedInfo(riotIDPuuid, regionSelect, riotID, RIOTAPIKEY)
+    allowed, retryAfter = consumeGlobalBudget(1)
+    if allowed:
+        queryRankedInfo(riotIDPuuid, regionSelect, riotID, RIOTAPIKEY)
     summonerRankDict = fetchFromSummonerRankedInfoDB(riotIDPuuid)
     
     if not summonerRankDict or rankIsUnranked(summonerRankDict):
@@ -465,6 +726,10 @@ def updateRank():
 
 @app.route('/getLobbyRanks', methods=['POST'])
 def getLobbyRanks():
+    limitError = enforceIpLimit("getLobbyRanks", heavy=False)
+    if limitError:
+        return limitError
+
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return jsonify({"error": "Request body must be JSON."}), 400
@@ -511,6 +776,10 @@ def getLobbyRanks():
             riotID = player["riotID"]
 
             if not puuid:
+                allowed, _ = consumeGlobalBudget(1)
+                if not allowed:
+                    rateLimited = True
+                    break
                 riotGameName, riotTagLine = riotSplitID(riotID)
                 if not riotTagLine:
                     continue
@@ -520,6 +789,10 @@ def getLobbyRanks():
                 insertDatabaseRiotID(riotID, puuid)
                 player["puuid"] = puuid
 
+            allowed, _ = consumeGlobalBudget(1)
+            if not allowed:
+                rateLimited = True
+                break
             result = queryRankedInfoByPuuid(puuid, regionSelect, riotID, RIOTAPIKEY)
             if isinstance(result, dict):
                 if result.get("rateLimited"):
@@ -534,6 +807,10 @@ def getLobbyRanks():
 
 @app.route('/getMatchRunes', methods=['POST'])
 def getMatchRunes():
+    limitError = enforceIpLimit("getMatchRunes", heavy=False)
+    if limitError:
+        return limitError
+
     payload, error = getRequestJSON(["gameID", "regionSelect"])
     if error:
         return error
@@ -541,6 +818,13 @@ def getMatchRunes():
     gameID = payload["gameID"].strip()
     if not gameID or len(gameID) > 32:
         return jsonify({"error": "Invalid game ID."}), 400
+
+    allowed, retryAfter = consumeGlobalBudget(1)
+    if not allowed:
+        return rateLimitResponse(
+            f"Riot API budget temporarily busy — try again in {retryAfter}s.",
+            retryAfter,
+        )
 
     match = fetchMatchById(gameID, payload["regionSelect"], RIOTAPIKEY)
     if not match:
@@ -561,6 +845,210 @@ def getMatchRunes():
 
     updateMatchRunePages(gameID, runePages)
     return jsonify({"runePages": runePages})
+
+
+@app.route('/getLiveGame', methods=['POST'])
+def getLiveGame():
+    limitError = enforceIpLimit("getLiveGame", heavy=False)
+    if limitError:
+        return limitError
+
+    payload, error = getRequestJSON(["riotID", "regionSelect"])
+    if error:
+        return error
+
+    regionSelect = payload["regionSelect"]
+    force = payload.get("force") is True
+    riotGameName, riotTagLine = riotSplitID(payload["riotID"])
+    if not riotTagLine:
+        return jsonify({"error": "Riot ID must include a #tagline."}), 400
+    riotID = f"{riotGameName}#{riotTagLine}"
+
+    riotIDPuuid = fetchFromRiotIDDB(riotID)
+    if not riotIDPuuid:
+        allowed, retryAfter = consumeGlobalBudget(1)
+        if not allowed:
+            return rateLimitResponse(
+                f"Riot API budget temporarily busy — try again in {retryAfter}s.",
+                retryAfter,
+            )
+        riotIDPuuid = queryRiotIDInfo(riotGameName, riotTagLine, regionSelect, RIOTAPIKEY)
+        if not riotIDPuuid:
+            return jsonify({"error": "Summoner not found."}), 404
+        insertDatabaseRiotID(riotID, riotIDPuuid)
+
+    cacheKey = (regionSelect, riotIDPuuid)
+    now = time.time()
+    cachedEntry = _LIVE_GAME_CACHE.get(cacheKey)
+    if cachedEntry:
+        if not force and (now - cachedEntry["ts"]) < LIVE_GAME_CACHE_TTL:
+            return jsonify(cachedEntry["data"])
+        if force:
+            canForce, _ = _liveForceCooldown.check(cacheKey)
+            if not canForce:
+                return jsonify(cachedEntry["data"])
+
+    allowed, retryAfter = consumeGlobalBudget(1)
+    if not allowed:
+        if cachedEntry:
+            return jsonify(cachedEntry["data"])
+        return rateLimitResponse(
+            f"Riot API budget temporarily busy — try again in {retryAfter}s.",
+            retryAfter,
+        )
+    if force:
+        _liveForceCooldown.mark(cacheKey)
+
+    result = fetchActiveGameByPuuid(riotIDPuuid, regionSelect, RIOTAPIKEY)
+    status = result.get("status")
+    if status == "not_in_game":
+        body = {"inGame": False}
+        _LIVE_GAME_CACHE[cacheKey] = {"ts": now, "data": body}
+        return jsonify(body)
+    if status == "rate_limited":
+        return jsonify({"error": "Riot rate limit reached. Try again shortly."}), 429
+    if status != "ok":
+        return jsonify({"error": "Could not load live game data."}), 502
+
+    game = result["game"]
+    champMap = loadChampIdMap()
+    spellMap = loadSummonerSpellMap()
+    runeMap = loadRunePageMap()
+
+    rawParticipants = game.get("participants") or []
+    puuids = [p.get("puuid") for p in rawParticipants if isinstance(p, dict) and p.get("puuid")]
+    cachedRanks = fetchRanksByPuuids(list(set(puuids))) if puuids else {}
+
+    participants = []
+    for p in rawParticipants:
+        if not isinstance(p, dict):
+            continue
+        puuid = p.get("puuid") or ""
+        champId = str(p.get("championId") or "")
+        champName = champMap.get(champId, "")
+        spell1 = spellMap.get(str(p.get("spell1Id") or ""), "Not Found")
+        spell2 = spellMap.get(str(p.get("spell2Id") or ""), "Not Found")
+        runePage = buildRunePage(p.get("perks"), runeMap)
+        primaryTree = (runePage or {}).get("primary") or {}
+        secondaryTree = (runePage or {}).get("secondary") or {}
+        primaryRunes = primaryTree.get("runes") or []
+        keystoneName = primaryRunes[0].get("name", "") if primaryRunes else ""
+        secondaryName = secondaryTree.get("name", "")
+
+        displayName = p.get("riotId") or p.get("summonerName") or "Unknown"
+        participants.append({
+            "puuid": puuid,
+            "riotID": displayName,
+            "playerTeamID": p.get("teamId"),
+            "championId": safeInt(p.get("championId")),
+            "Champ": champName,
+            "summonerSpell1": spell1,
+            "summonerSpell2": spell2,
+            "keystone": keystoneName,
+            "secondaryRune": secondaryName,
+            "runePage": runePage,
+            "rank": clientRankFromRow(cachedRanks.get(puuid)) if puuid else None,
+            "summonerLevel": getCachedSummonerLevel(regionSelect, puuid) if puuid else None,
+            "mastery": getCachedMastery(regionSelect, puuid, p.get("championId")) if (puuid and p.get("championId")) else None,
+        })
+
+    queueId = safeInt(game.get("gameQueueConfigId"))
+    if queueId in (400, 420, 430, 440, 490, 700):
+        blueTeam = sortTeamByRole([p for p in participants if p.get("playerTeamID") == 100])
+        redTeam = sortTeamByRole([p for p in participants if p.get("playerTeamID") == 200])
+        others = [p for p in participants if p.get("playerTeamID") not in (100, 200)]
+        participants = blueTeam + redTeam + others
+
+    bans = {"blue": [], "red": []}
+    for ban in game.get("bannedChampions") or []:
+        if not isinstance(ban, dict):
+            continue
+        champName = champMap.get(str(ban.get("championId") or ""), "")
+        if not champName:
+            continue
+        if ban.get("teamId") == 100:
+            bans["blue"].append(champName)
+        elif ban.get("teamId") == 200:
+            bans["red"].append(champName)
+
+    body = {
+        "inGame": True,
+        "gameID": str(game.get("gameId") or ""),
+        "queueId": queueId,
+        "queueType": QUEUE_LABELS.get(queueId, "Custom / Other"),
+        "gameStartTime": safeInt(game.get("gameStartTime")),
+        "gameLength": safeInt(game.get("gameLength")),
+        "bans": bans,
+        "participants": participants,
+    }
+    _LIVE_GAME_CACHE[cacheKey] = {"ts": now, "data": body}
+    return jsonify(body)
+
+
+@app.route('/getLiveDetails', methods=['POST'])
+def getLiveDetails():
+    """Lazy-fetch cached/Riot champion mastery and summoner level for a live lobby."""
+    limitError = enforceIpLimit("getLiveDetails", heavy=False)
+    if limitError:
+        return limitError
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Request body must be JSON."}), 400
+
+    regionSelect = payload.get("regionSelect")
+    if regionSelect not in ALLOWED_REGIONS:
+        return jsonify({"error": "Unsupported region."}), 400
+
+    players = payload.get("players")
+    if not isinstance(players, list) or len(players) > 10:
+        return jsonify({"error": "players must be a list of at most 10 players."}), 400
+
+    details = {}
+    rateLimited = False
+    for player in players:
+        if not isinstance(player, dict):
+            continue
+        puuid = player.get("puuid") if isinstance(player.get("puuid"), str) else ""
+        championId = safeInt(player.get("championId"))
+        if not puuid:
+            continue
+
+        entry = {}
+        if not rateLimited:
+            cachedLevel = getCachedSummonerLevel(regionSelect, puuid)
+            if isinstance(cachedLevel, int):
+                entry["summonerLevel"] = cachedLevel
+            else:
+                allowed, _ = consumeGlobalBudget(1)
+                if not allowed:
+                    rateLimited = True
+                else:
+                    level = fetchSummonerLevelByPuuid(puuid, regionSelect, RIOTAPIKEY)
+                    if isinstance(level, dict) and level.get("rateLimited"):
+                        rateLimited = True
+                    elif isinstance(level, int):
+                        entry["summonerLevel"] = level
+
+        if not rateLimited and championId:
+            cachedMastery = getCachedMastery(regionSelect, puuid, championId)
+            if isinstance(cachedMastery, dict):
+                entry["mastery"] = cachedMastery
+            else:
+                allowed, _ = consumeGlobalBudget(1)
+                if not allowed:
+                    rateLimited = True
+                else:
+                    mastery = fetchChampionMasteryByPuuid(puuid, championId, regionSelect, RIOTAPIKEY)
+                    if isinstance(mastery, dict) and mastery.get("rateLimited"):
+                        rateLimited = True
+                    elif isinstance(mastery, dict):
+                        entry["mastery"] = mastery
+
+        if entry:
+            details[puuid] = entry
+
+    return jsonify({"details": details, "rateLimited": rateLimited})
 
 
 @app.route('/getItemIcons/<path:filename>', methods=['GET'])

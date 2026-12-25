@@ -10,6 +10,7 @@
 
   const statusEl = document.getElementById("status");
   const playerContainer = document.getElementById("player-container");
+  const liveContainer = document.getElementById("live-container");
   const profileContainer = document.getElementById("profile-container");
   const dataContainer = document.getElementById("data-container");
   const showMoreDiv = document.getElementById("showMoreButtonDiv");
@@ -18,6 +19,14 @@
     searchToken: 0,
     cards: [],
     rankCache: {},
+    rankData: null,
+    liveGame: null,
+    liveOpen: false,
+    liveTimer: null,
+    liveRanksLoaded: false,
+    liveRanksLoading: false,
+    liveDetailsLoaded: false,
+    liveDetailsLoading: false,
     riotID: "",
     busy: false,
   };
@@ -82,6 +91,7 @@
     statusEl.textContent = message || "";
     statusEl.classList.toggle("is-error", tone === "error");
     statusEl.classList.toggle("is-ok", tone === "ok");
+    statusEl.classList.toggle("is-loading", tone === "loading");
   }
 
   function setBusy(isBusy) {
@@ -101,12 +111,17 @@
   }
 
   function clearResults() {
+    stopLiveTimer();
     dataContainer.innerHTML = "";
     showMoreDiv.innerHTML = "";
     profileContainer.hidden = true;
     profileContainer.innerHTML = "";
     playerContainer.hidden = true;
     playerContainer.innerHTML = "";
+    if (liveContainer) {
+      liveContainer.hidden = true;
+      liveContainer.innerHTML = "";
+    }
   }
 
   async function postJSON(url, body) {
@@ -565,16 +580,279 @@
 
   /* --------------------------------------------------------- rank card */
 
+  function computeRecentStats() {
+    const cards = state.cards || [];
+    if (!cards.length) {
+      return null;
+    }
+
+    let wins = 0;
+    let kills = 0;
+    let deaths = 0;
+    let assists = 0;
+    let csPerMinTotal = 0;
+    let kpTotal = 0;
+
+    cards.forEach(function (card) {
+      const player = card.player || {};
+      const game = card.game || {};
+      const participants = card.participants || [];
+      if (player.win) {
+        wins += 1;
+      }
+      kills += Number(player.kills) || 0;
+      deaths += Number(player.deaths) || 0;
+      assists += Number(player.assists) || 0;
+      const minutes = durationToMinutes(game.gameDurationMinutes);
+      csPerMinTotal += minutes > 0 ? (Number(player.totalCS) || 0) / minutes : 0;
+      kpTotal += killParticipation(player, participants);
+    });
+
+    const count = cards.length;
+    const recentWR = Math.round((wins / count) * 100);
+    const avgKda = deaths === 0 ? (kills + assists > 0 ? "∞" : "0.00") : ((kills + assists) / deaths).toFixed(2);
+    const avgCs = (csPerMinTotal / count).toFixed(1);
+    const avgKp = Math.round(kpTotal / count);
+
+    return {
+      count: count,
+      wins: wins,
+      losses: count - wins,
+      recentWR: recentWR,
+      avgKda: avgKda,
+      avgCs: avgCs,
+      avgKp: avgKp,
+    };
+  }
+
+  function leaderRow(label, value, toneClass) {
+    return (
+      '<li class="leader-row">' +
+      '<span class="leader-label">' +
+      escapeHtml(label) +
+      "</span>" +
+      '<span class="leader-dots" aria-hidden="true"></span>' +
+      '<span class="leader-value' +
+      (toneClass ? " " + toneClass : "") +
+      '">' +
+      escapeHtml(value) +
+      "</span>" +
+      "</li>"
+    );
+  }
+
+  const CHAMP_DISPLAY_NAMES = {
+    aurelionsol: "Aurelion Sol",
+    belveth: "Bel'Veth",
+    chogath: "Cho'Gath",
+    drmundo: "Dr. Mundo",
+    fiddlesticks: "Fiddlesticks",
+    jarvaniv: "Jarvan IV",
+    kaisa: "Kai'Sa",
+    khazix: "Kha'Zix",
+    kogmaw: "Kog'Maw",
+    ksante: "K'Sante",
+    leblanc: "LeBlanc",
+    leesin: "Lee Sin",
+    masteryi: "Master Yi",
+    missfortune: "Miss Fortune",
+    monkeyking: "Wukong",
+    nunu: "Nunu & Willump",
+    reksai: "Rek'Sai",
+    renata: "Renata Glasc",
+    tahmkench: "Tahm Kench",
+    twistedfate: "Twisted Fate",
+    velkoz: "Vel'Koz",
+    xinzhao: "Xin Zhao",
+  };
+
+  function formatChampName(raw) {
+    const value = String(raw || "");
+    const known = CHAMP_DISPLAY_NAMES[value.toLowerCase()];
+    if (known) {
+      return known;
+    }
+    return value.replace(/([a-z])([A-Z])/g, "$1 $2");
+  }
+
+  function computeTopChamps(limit) {
+    const cards = state.cards || [];
+    if (!cards.length) {
+      return [];
+    }
+
+    const byChamp = new Map();
+    cards.forEach(function (card) {
+      const player = card.player || {};
+      const game = card.game || {};
+      const rawChamp = String(player.Champ || "").trim();
+      if (!rawChamp) {
+        return;
+      }
+
+      const key = rawChamp.toLowerCase();
+      let entry = byChamp.get(key);
+      if (!entry) {
+        entry = {
+          champ: rawChamp,
+          games: 0,
+          wins: 0,
+          kills: 0,
+          deaths: 0,
+          assists: 0,
+          cs: 0,
+          minutes: 0,
+        };
+        byChamp.set(key, entry);
+      }
+
+      entry.games += 1;
+      if (player.win) {
+        entry.wins += 1;
+      }
+      entry.kills += Number(player.kills) || 0;
+      entry.deaths += Number(player.deaths) || 0;
+      entry.assists += Number(player.assists) || 0;
+      entry.cs += Number(player.totalCS) || 0;
+      entry.minutes += durationToMinutes(game.gameDurationMinutes);
+    });
+
+    return Array.from(byChamp.values())
+      .sort(function (a, b) {
+        if (b.games !== a.games) {
+          return b.games - a.games;
+        }
+        if (b.wins !== a.wins) {
+          return b.wins - a.wins;
+        }
+        const kdaA = a.deaths === 0 ? a.kills + a.assists : (a.kills + a.assists) / a.deaths;
+        const kdaB = b.deaths === 0 ? b.kills + b.assists : (b.kills + b.assists) / b.deaths;
+        return kdaB - kdaA;
+      })
+      .slice(0, limit || 4);
+  }
+
+  function renderTopChamps() {
+    const top = computeTopChamps(4);
+    if (!top.length) {
+      return "";
+    }
+
+    const rows = top
+      .map(function (entry) {
+        const name = formatChampName(entry.champ);
+        const wr = Math.round((entry.wins / entry.games) * 100);
+        const avgCs = (entry.cs / entry.games).toFixed(0);
+        const csPerMin = entry.minutes > 0 ? (entry.cs / entry.minutes).toFixed(1) : "0.0";
+        const kdaValue = entry.deaths === 0 ? null : (entry.kills + entry.assists) / entry.deaths;
+        const kdaText =
+          entry.deaths === 0
+            ? entry.kills + entry.assists > 0
+              ? "∞"
+              : "0.00"
+            : kdaValue.toFixed(2);
+        const avgK = (entry.kills / entry.games).toFixed(1);
+        const avgD = (entry.deaths / entry.games).toFixed(1);
+        const avgA = (entry.assists / entry.games).toFixed(1);
+        const kdaTone = kdaValue == null || kdaValue >= 3 ? " is-win" : kdaValue < 2 ? " is-loss" : "";
+        const wrTone = wr >= 50 ? " is-win" : " is-loss";
+
+        return (
+          '<li class="top-champ-row">' +
+          '<div class="top-champ-id">' +
+          sprite("champ", entry.champ, "champ-sm") +
+          '<div class="top-champ-meta">' +
+          '<span class="top-champ-name" title="' +
+          escapeHtml(name) +
+          '">' +
+          escapeHtml(name) +
+          "</span>" +
+          '<span class="top-champ-sub">CS ' +
+          avgCs +
+          " (" +
+          csPerMin +
+          ")</span>" +
+          "</div>" +
+          "</div>" +
+          '<div class="top-champ-kda">' +
+          '<span class="top-champ-kda-ratio' +
+          kdaTone +
+          '">' +
+          escapeHtml(kdaText) +
+          " KDA</span>" +
+          '<span class="top-champ-sub">' +
+          avgK +
+          " / " +
+          avgD +
+          " / " +
+          avgA +
+          "</span>" +
+          "</div>" +
+          '<div class="top-champ-wr">' +
+          '<span class="top-champ-wr-val' +
+          wrTone +
+          '">' +
+          wr +
+          "%</span>" +
+          '<span class="top-champ-sub">' +
+          entry.games +
+          (entry.games === 1 ? " game" : " games") +
+          "</span>" +
+          "</div>" +
+          "</li>"
+        );
+      })
+      .join("");
+
+    return '<ul class="top-champs" aria-label="Most played champions">' + rows + "</ul>";
+  }
+
+  function renderRankLeaders(seasonWins, seasonLosses, seasonWR) {
+    const rows = [];
+    if (seasonWins != null && seasonLosses != null) {
+      rows.push(
+        leaderRow(
+          "Season",
+          seasonWins + "W·" + seasonLosses + "L (" + seasonWR + "%)"
+        )
+      );
+    }
+
+    const recent = computeRecentStats();
+    if (recent) {
+      rows.push(
+        leaderRow(
+          "Last " + recent.count,
+          recent.recentWR + "% (" + recent.wins + "–" + recent.losses + ")",
+          recent.recentWR >= 50 ? "is-win" : "is-loss"
+        )
+      );
+      rows.push(leaderRow("Avg KDA", recent.avgKda));
+      rows.push(leaderRow("CS/m · KP", recent.avgCs + " · " + recent.avgKp + "%"));
+    }
+
+    if (!rows.length) {
+      return "";
+    }
+
+    return '<ul class="leader-list">' + rows.join("") + "</ul>";
+  }
+
   function renderRank(payload) {
     const data = Array.isArray(payload) ? payload[0] : payload;
     if (!data) {
-      renderUnranked("No Ranked Solo/Duo data for this player.");
+      state.rankData = { unranked: true, message: "No Ranked Solo/Duo data for this player." };
+      renderUnranked(state.rankData.message);
       return;
     }
 
+    state.rankData = data;
+
     const tier = String(data.tier || "").toUpperCase();
     const division = String(data.rank || "").toUpperCase();
-    const lp = Math.max(0, Math.min(100, Number(data.leaguePoints) || 0));
+    const isApex = APEX_TIERS.has(tier);
+    const lp = Math.max(0, Number(data.leaguePoints) || 0);
+    const lpBarPct = isApex ? 100 : Math.min(100, lp);
     const wins = Number(data.wins) || 0;
     const losses = Number(data.losses) || 0;
     const total = wins + losses;
@@ -583,7 +861,7 @@
     const tierName = tier
       ? tier.charAt(0) + tier.slice(1).toLowerCase()
       : "Unranked";
-    const showDivision = tier && division && !APEX_TIERS.has(tier);
+    const showDivision = tier && division && !isApex;
 
     let emblem;
     if (RANK_ICONS.has(tier.toLowerCase())) {
@@ -598,11 +876,15 @@
         "</span>";
     }
 
+    const topChampsHtml = renderTopChamps();
     playerContainer.innerHTML =
       '<div class="rank-card">' +
+      '<div class="rank-card-grid' +
+      (topChampsHtml ? " has-champs" : "") +
+      '">' +
+      '<div class="rank-primary">' +
       emblem +
       '<div class="rank-body">' +
-      '<p class="eyebrow">Ranked Solo/Duo</p>' +
       '<p class="rank-tier">' +
       escapeHtml(tierName) +
       (showDivision ? ' <span class="division">' + escapeHtml(division) + "</span>" : "") +
@@ -610,39 +892,55 @@
       '<div class="lp-meter" role="img" aria-label="' +
       lp +
       ' league points"><span style="width:' +
-      lp +
+      lpBarPct +
       '%"></span></div>' +
-      '<p class="rank-meta">' +
-      "<span><strong>" +
-      lp +
-      "</strong> LP</span>" +
-      "<span><strong>" +
-      wins +
-      "</strong>W <strong>" +
-      losses +
-      "</strong>L</span>" +
-      '<span class="win-rate">' +
-      winRate +
-      "% WR</span>" +
-      "</p>" +
+      '<p class="rank-sub"><strong>' +
+      formatNumber(lp) +
+      "</strong> LP · " +
+      total +
+      " games</p>" +
+      "</div>" +
+      "</div>" +
+      topChampsHtml +
+      renderRankLeaders(wins, losses, winRate) +
       "</div>" +
       "</div>";
     playerContainer.hidden = false;
   }
 
   function renderUnranked(message) {
+    state.rankData = { unranked: true, message: message || "No Ranked Solo/Duo data for this player." };
+    const topChampsHtml = renderTopChamps();
     playerContainer.innerHTML =
       '<div class="rank-card">' +
+      '<div class="rank-card-grid' +
+      (topChampsHtml ? " has-champs" : "") +
+      '">' +
+      '<div class="rank-primary">' +
       '<span class="rank-emblem rank-emblem--fallback" aria-hidden="true">?</span>' +
       '<div class="rank-body">' +
-      '<p class="eyebrow">Ranked Solo/Duo</p>' +
       '<p class="rank-tier">Unranked</p>' +
-      '<p class="rank-meta">' +
-      escapeHtml(message || "No Ranked Solo/Duo data for this player.") +
+      '<p class="rank-sub">' +
+      escapeHtml(state.rankData.message) +
       "</p>" +
+      "</div>" +
+      "</div>" +
+      topChampsHtml +
+      renderRankLeaders(null, null, null) +
       "</div>" +
       "</div>";
     playerContainer.hidden = false;
+  }
+
+  function refreshRankCard() {
+    if (!state.rankData || playerContainer.hidden) {
+      return;
+    }
+    if (state.rankData.unranked) {
+      renderUnranked(state.rankData.message);
+    } else {
+      renderRank(state.rankData);
+    }
   }
 
   async function rankSearch(riotID, token) {
@@ -665,24 +963,559 @@
 
   /* ------------------------------------------------------------ profile */
 
-  function renderProfile(riotID, count) {
+  function renderProfile(riotID) {
+    const isLive = Boolean(state.liveGame && state.liveGame.inGame);
+    const liveButton = isLive
+      ? '<button class="btn live-btn" type="button" data-action="toggle-live" aria-expanded="' +
+        String(state.liveOpen) +
+        '"><span class="live-dot" aria-hidden="true"></span>Live</button>'
+      : "";
+
     profileContainer.innerHTML =
       '<div class="profile">' +
       "<div>" +
-      '<p class="eyebrow">Match history</p>' +
       "<h1>" +
       escapeHtml(riotID) +
       "</h1>" +
       "</div>" +
       '<div class="profile-actions">' +
-      '<span class="game-count">' +
-      count +
-      (count === 1 ? " game" : " games") +
-      "</span>" +
+      liveButton +
       '<button class="btn btn-ghost" type="button" data-action="update">Refresh</button>' +
       "</div>" +
       "</div>";
     profileContainer.hidden = false;
+  }
+
+  /* ----------------------------------------------------------- live game */
+
+  function stopLiveTimer() {
+    if (state.liveTimer) {
+      clearInterval(state.liveTimer);
+      state.liveTimer = null;
+    }
+  }
+
+  function formatElapsed(startTimeMs, fallbackSec) {
+    if (!startTimeMs) {
+      return fallbackSec > 0
+        ? Math.floor(fallbackSec / 60) + ":" + String(fallbackSec % 60).padStart(2, "0")
+        : "Loading…";
+    }
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - startTimeMs) / 1000));
+    const mins = Math.floor(elapsedSec / 60);
+    const secs = elapsedSec % 60;
+    return mins + ":" + String(secs).padStart(2, "0");
+  }
+
+  function startLiveTimer() {
+    stopLiveTimer();
+    if (!state.liveGame || !state.liveGame.inGame || !state.liveOpen || !liveContainer) {
+      return;
+    }
+    const timerEl = liveContainer.querySelector("[data-live-timer]");
+    if (!timerEl) {
+      return;
+    }
+    const update = function () {
+      timerEl.textContent = formatElapsed(
+        state.liveGame.gameStartTime,
+        state.liveGame.gameLength
+      );
+    };
+    update();
+    if (state.liveGame.gameStartTime) {
+      state.liveTimer = setInterval(update, 1000);
+    }
+  }
+
+  function buildLiveBans(bans) {
+    if (!Array.isArray(bans) || !bans.length) {
+      return "";
+    }
+    const icons = bans
+      .map(function (champ) {
+        return sprite("champ", champ);
+      })
+      .join("");
+    return (
+      '<div class="live-bans" aria-label="Banned champions">' +
+      '<span class="live-bans-label">Bans</span>' +
+      icons +
+      "</div>"
+    );
+  }
+
+  function buildLiveRunes(member) {
+    if (!member || !member.runePage) {
+      return '<span class="rune-missing" title="Rune data unavailable">—</span>';
+    }
+    const primary = member.runePage.primary;
+    const secondary = member.runePage.secondary;
+    const keystone = primary && primary.runes && primary.runes[0];
+    const keystoneTitle = keystone && keystone.name ? escapeHtml(keystone.name) : "";
+    const secondaryTitle = secondary && secondary.name ? escapeHtml(secondary.name) : "";
+
+    return (
+      '<span class="live-runes">' +
+      (keystoneTitle
+        ? '<span title="' + keystoneTitle + '">' + keystoneMarkup(member, "live-rune-icon", 26) + "</span>"
+        : keystoneMarkup(member, "live-rune-icon", 26)) +
+      (secondaryTitle
+        ? '<span title="' + secondaryTitle + '">' + secondaryTreeMarkup(member, "live-rune-tree", 20) + "</span>"
+        : secondaryTreeMarkup(member, "live-rune-tree", 20)) +
+      "</span>"
+    );
+  }
+
+  function formatMasteryPoints(points) {
+    const n = Number(points) || 0;
+    if (n >= 1000000) {
+      return (n / 1000000).toFixed(1).replace(/\.0$/, "") + "M";
+    }
+    if (n >= 1000) {
+      return (n >= 10000 ? Math.round(n / 1000) : (n / 1000).toFixed(1).replace(/\.0$/, "")) + "k";
+    }
+    return String(n);
+  }
+
+  function masteryHtml(mastery) {
+    if (!mastery) {
+      return '<span class="muted">—</span>';
+    }
+    const level = Number(mastery.level) || 0;
+    const points = Number(mastery.points) || 0;
+    const levelClass = level >= 10 ? " is-high" : level <= 2 ? " is-low" : "";
+    return (
+      '<span class="live-mastery">' +
+      '<span class="mastery-level' +
+      levelClass +
+      '">M' +
+      level +
+      "</span>" +
+      '<span class="mastery-points">' +
+      escapeHtml(formatMasteryPoints(points)) +
+      "</span>" +
+      "</span>"
+    );
+  }
+
+  function profileHref(rawName) {
+    if (window.MTrackURL && typeof window.MTrackURL.profilePath === "function") {
+      return window.MTrackURL.profilePath(regionSelect.value, rawName);
+    }
+    return "/";
+  }
+
+  function playerLinkHtml(rawName) {
+    const escaped = escapeHtml(rawName);
+    const href = escapeHtml(profileHref(rawName));
+    return (
+      '<a class="player-link" href="' +
+      href +
+      '" data-riot-id="' +
+      escaped +
+      '" title="View ' +
+      escaped +
+      '">' +
+      escaped +
+      "</a>"
+    );
+  }
+
+  function buildLiveTeamTable(team, profileName) {
+    const rows = team
+      .map(function (member) {
+        const isYou =
+          member.riotID &&
+          profileName &&
+          member.riotID.toLowerCase() === profileName.toLowerCase();
+        const puuid = member.puuid || "";
+        const rank = rankFor(member);
+        const rankTier = rank ? String(rank.tier || "").toUpperCase() : "";
+        const rankClass = !rank ? " is-unknown" : rankTier === "UNRANKED" ? " is-unranked" : "";
+        const rankAttribute = puuid
+          ? ' data-rank-puuid="' + escapeHtml(puuid) + '"'
+          : "";
+        const isHot = Boolean(rank && rank.hotStreak);
+        const levelVal = member.summonerLevel;
+        const levelCell =
+          '<td class="level-cell">' +
+          (typeof levelVal === "number"
+            ? '<span class="live-level' +
+              (levelVal < 50 ? " is-low" : "") +
+              '" data-level-puuid="' +
+              escapeHtml(puuid) +
+              '">' +
+              levelVal +
+              "</span>"
+            : '<span class="live-level is-unknown" data-level-puuid="' +
+              escapeHtml(puuid) +
+              '">—</span>') +
+          "</td>";
+        const hotBadge =
+          '<span class="hot-badge" data-hot-puuid="' +
+          escapeHtml(puuid) +
+          '" title="On a ranked win streak"' +
+          (isHot ? "" : " hidden") +
+          ">Hot</span>";
+
+        return (
+          '<tr class="' +
+          (isYou ? "is-you" : "") +
+          '">' +
+          "<td>" +
+          '<span class="score-champ">' +
+          '<span class="champ-wrap">' +
+          sprite("champ", member.Champ, "champ-sm") +
+          "</span>" +
+          '<span class="spells">' +
+          sprite("spell", member.summonerSpell1) +
+          sprite("spell", member.summonerSpell2) +
+          "</span>" +
+          "</span>" +
+          "</td>" +
+          '<td class="player-cell">' +
+          '<span class="live-name-row">' +
+          playerLinkHtml(member.riotID) +
+          hotBadge +
+          "</span>" +
+          '<span class="player-rank' +
+          rankClass +
+          '"' +
+          rankAttribute +
+          ">" +
+          escapeHtml(formatRank(rank)) +
+          "</span>" +
+          "</td>" +
+          levelCell +
+          '<td class="rune-cell">' +
+          buildLiveRunes(member) +
+          "</td>" +
+          '<td class="mastery-cell" data-mastery-puuid="' +
+          escapeHtml(puuid) +
+          '">' +
+          masteryHtml(member.mastery) +
+          "</td>" +
+          "</tr>"
+        );
+      })
+      .join("");
+
+    return (
+      '<div class="table-scroll">' +
+      '<table class="score-table live-table">' +
+      "<thead><tr>" +
+      '<th scope="col">Champ</th>' +
+      '<th scope="col">Player</th>' +
+      '<th scope="col">Lv</th>' +
+      '<th scope="col">Runes</th>' +
+      '<th scope="col">Mastery</th>' +
+      "</tr></thead>" +
+      "<tbody>" +
+      rows +
+      "</tbody>" +
+      "</table>" +
+      "</div>"
+    );
+  }
+
+  function applyLiveRankLabels() {
+    if (!liveContainer) {
+      return;
+    }
+    liveContainer.querySelectorAll("[data-rank-puuid]").forEach(function (element) {
+      const puuid = element.getAttribute("data-rank-puuid");
+      const rank = puuid ? state.rankCache[puuid] || null : null;
+      const tier = rank ? String(rank.tier || "").toUpperCase() : "";
+      element.textContent = formatRank(rank);
+      element.classList.toggle("is-unranked", tier === "UNRANKED");
+      element.classList.toggle("is-unknown", !rank);
+    });
+    liveContainer.querySelectorAll("[data-hot-puuid]").forEach(function (element) {
+      const puuid = element.getAttribute("data-hot-puuid");
+      const rank = puuid ? state.rankCache[puuid] || null : null;
+      element.hidden = !(rank && rank.hotStreak);
+    });
+    const avgEl = liveContainer.querySelector("[data-live-avg]");
+    if (avgEl && state.liveGame) {
+      avgEl.textContent = averageRankLabel({
+        participants: state.liveGame.participants || [],
+        ranksLoaded: state.liveRanksLoaded,
+        expanded: true,
+      });
+    }
+  }
+
+  function applyLiveDetails() {
+    if (!liveContainer || !state.liveGame) {
+      return;
+    }
+    const participants = state.liveGame.participants || [];
+    participants.forEach(function (p) {
+      if (!p || !p.puuid) {
+        return;
+      }
+      const levelEl = liveContainer.querySelector(
+        '[data-level-puuid="' + CSS.escape(p.puuid) + '"]'
+      );
+      if (levelEl && typeof p.summonerLevel === "number") {
+        levelEl.textContent = String(p.summonerLevel);
+        levelEl.classList.toggle("is-low", p.summonerLevel < 50);
+        levelEl.classList.remove("is-unknown");
+      }
+      const masteryEl = liveContainer.querySelector(
+        '[data-mastery-puuid="' + CSS.escape(p.puuid) + '"]'
+      );
+      if (masteryEl && p.mastery) {
+        masteryEl.innerHTML = masteryHtml(p.mastery);
+      }
+    });
+  }
+
+  async function loadLiveDetails() {
+    const live = state.liveGame;
+    if (!live || !live.inGame || state.liveDetailsLoading || state.liveDetailsLoaded) {
+      return;
+    }
+    const participants = live.participants || [];
+    const needsDetails = participants.some(function (p) {
+      return p && p.puuid && (typeof p.summonerLevel !== "number" || !p.mastery);
+    });
+    if (!needsDetails) {
+      state.liveDetailsLoaded = true;
+      return;
+    }
+
+    state.liveDetailsLoading = true;
+    const players = participants
+      .filter(function (p) {
+        return p && p.puuid;
+      })
+      .map(function (p) {
+        return { puuid: p.puuid, championId: p.championId || 0 };
+      });
+
+    try {
+      const data = await postJSON("/getLiveDetails", {
+        players: players,
+        regionSelect: regionSelect.value,
+      });
+      const details = (data && data.details) || {};
+      participants.forEach(function (p) {
+        const entry = p && p.puuid ? details[p.puuid] : null;
+        if (!entry) {
+          return;
+        }
+        if (typeof entry.summonerLevel === "number") {
+          p.summonerLevel = entry.summonerLevel;
+        }
+        if (entry.mastery) {
+          p.mastery = entry.mastery;
+        }
+      });
+      if (data && data.rateLimited && liveContainer) {
+        const note = liveContainer.querySelector("[data-live-note]");
+        if (note && note.hidden) {
+          note.textContent = "Riot rate limit reached — some levels or masteries could not be loaded.";
+          note.hidden = false;
+        }
+      }
+    } catch (error) {
+      // Progressive enhancement: live matchup works even without mastery/level.
+    } finally {
+      state.liveDetailsLoading = false;
+      state.liveDetailsLoaded = true;
+      applyLiveDetails();
+    }
+  }
+
+  async function loadLiveRanks() {
+    const live = state.liveGame;
+    if (!live || !live.inGame || state.liveRanksLoading || state.liveRanksLoaded) {
+      return;
+    }
+
+    const participants = live.participants || [];
+    const needsRank = participants.some(function (p) {
+      return p && p.puuid && !rankFor(p);
+    });
+    if (!needsRank) {
+      state.liveRanksLoaded = true;
+      applyLiveRankLabels();
+      return;
+    }
+
+    state.liveRanksLoading = true;
+    const players = participants
+      .filter(function (p) {
+        return p && (p.puuid || p.riotID);
+      })
+      .map(function (p) {
+        return { riotID: p.riotID || "", puuid: p.puuid || "" };
+      });
+
+    try {
+      const data = await postJSON("/getLobbyRanks", {
+        players: players,
+        regionSelect: regionSelect.value,
+        fetchMissing: true,
+      });
+      const ranks = (data && data.ranks) || {};
+      Object.keys(ranks).forEach(function (puuid) {
+        if (ranks[puuid]) {
+          state.rankCache[puuid] = ranks[puuid];
+          participants.forEach(function (p) {
+            if (p && p.puuid === puuid) {
+              p.rank = ranks[puuid];
+            }
+          });
+        }
+      });
+      if (data && data.rateLimited && liveContainer) {
+        const note = liveContainer.querySelector("[data-live-note]");
+        if (note) {
+          note.textContent = "Riot rate limit reached — some ranks could not be loaded.";
+          note.hidden = false;
+        }
+      }
+    } catch (error) {
+      // Progressive enhancement: live matchup works even without rank fetches.
+    } finally {
+      state.liveRanksLoading = false;
+      state.liveRanksLoaded = true;
+      applyLiveRankLabels();
+    }
+  }
+
+  function renderLiveGame() {
+    if (!liveContainer) {
+      return;
+    }
+    const live = state.liveGame;
+    if (!live || !live.inGame || !state.liveOpen) {
+      stopLiveTimer();
+      liveContainer.hidden = true;
+      liveContainer.innerHTML = "";
+      return;
+    }
+
+    const participants = live.participants || [];
+    const blue = participants.filter(function (p) {
+      return p.playerTeamID === 100;
+    });
+    const red = participants.filter(function (p) {
+      return p.playerTeamID === 200;
+    });
+    const bans = live.bans || {};
+    const onRed = red.some(function (p) {
+      return (
+        p.riotID &&
+        state.riotID &&
+        p.riotID.toLowerCase() === state.riotID.toLowerCase()
+      );
+    });
+    const leftTeam = onRed
+      ? { side: "is-red", players: red, bans: bans.red }
+      : { side: "is-blue", players: blue, bans: bans.blue };
+    const rightTeam = onRed
+      ? { side: "is-blue", players: blue, bans: bans.blue }
+      : { side: "is-red", players: red, bans: bans.red };
+    const hasAnyBans =
+      (leftTeam.bans && leftTeam.bans.length) ||
+      (rightTeam.bans && rightTeam.bans.length);
+    const avgLabel = averageRankLabel({
+      participants: participants,
+      ranksLoaded: state.liveRanksLoaded,
+      expanded: true,
+    });
+
+    liveContainer.innerHTML =
+      '<div class="live-card">' +
+      '<div class="live-header">' +
+      '<div class="live-meta">' +
+      '<span class="live-badge"><span class="live-dot" aria-hidden="true"></span>Live</span>' +
+      '<span class="live-queue">' +
+      escapeHtml(live.queueType || "Live Game") +
+      "</span>" +
+      '<span class="live-timer" data-live-timer>' +
+      escapeHtml(formatElapsed(live.gameStartTime, live.gameLength)) +
+      "</span>" +
+      '<span class="tag-pill" data-live-avg>' +
+      escapeHtml(avgLabel) +
+      "</span>" +
+      "</div>" +
+      "</div>" +
+      '<div class="live-body">' +
+      '<div class="live-teams-grid">' +
+      '<div class="live-team live-team--left ' +
+      leftTeam.side +
+      '">' +
+      (hasAnyBans
+        ? '<div class="live-team-head">' + buildLiveBans(leftTeam.bans) + "</div>"
+        : "") +
+      buildLiveTeamTable(leftTeam.players, state.riotID) +
+      "</div>" +
+      '<div class="live-team live-team--right ' +
+      rightTeam.side +
+      '">' +
+      (hasAnyBans
+        ? '<div class="live-team-head">' + buildLiveBans(rightTeam.bans) + "</div>"
+        : "") +
+      buildLiveTeamTable(rightTeam.players, state.riotID) +
+      "</div>" +
+      "</div>" +
+      '<p class="rank-note" data-live-note hidden></p>' +
+      "</div>" +
+      "</div>";
+    liveContainer.hidden = false;
+    startLiveTimer();
+    loadLiveRanks();
+    loadLiveDetails();
+  }
+
+  async function checkLiveGame(riotID, token, force) {
+    try {
+      const data = await postJSON("/getLiveGame", {
+        riotID: riotID,
+        regionSelect: regionSelect.value,
+        force: Boolean(force),
+      });
+      if (token != null && token !== state.searchToken) {
+        return;
+      }
+
+      if (data && data.inGame) {
+        (data.participants || []).forEach(function (p) {
+          if (p && p.puuid && p.rank) {
+            rememberRank(p.puuid, p.rank);
+          }
+        });
+        state.liveGame = data;
+        state.liveRanksLoaded = false;
+        state.liveRanksLoading = false;
+        state.liveDetailsLoaded = false;
+        state.liveDetailsLoading = false;
+        state.liveOpen = true;
+      } else {
+        state.liveGame = null;
+        state.liveOpen = false;
+      }
+
+      if (state.riotID) {
+        renderProfile(state.riotID);
+      }
+      renderLiveGame();
+    } catch (error) {
+      if (token != null && token !== state.searchToken) {
+        return;
+      }
+      state.liveGame = null;
+      state.liveOpen = false;
+      if (state.riotID) {
+        renderProfile(state.riotID);
+      }
+      renderLiveGame();
+    }
   }
 
   /* -------------------------------------------------------- match cards */
@@ -870,13 +1703,7 @@
           "</span>" +
           "</td>" +
           '<td class="player-cell">' +
-          '<button class="player-link" type="button" data-riot-id="' +
-          name +
-          '" title="View ' +
-          name +
-          '">' +
-          name +
-          "</button>" +
+          playerLinkHtml(member.riotID) +
           '<span class="player-rank' +
           rankClass +
           '"' +
@@ -917,7 +1744,7 @@
       '<table class="score-table">' +
       "<thead><tr>" +
       '<th scope="col">Champion</th>' +
-      '<th scope="col">Player</th>' +
+      '<th scope="col">Player &amp; Rank</th>' +
       '<th scope="col">KDA</th>' +
       '<th scope="col">Gold</th>' +
       '<th scope="col">CS</th>' +
@@ -947,13 +1774,17 @@
       return !ownIds.has(member);
     });
 
+    const playerWon = Boolean(player.win);
+
     return (
-      '<div class="team-block">' +
-      '<h3 class="team-heading">Your Team</h3>' +
+      '<div class="team-block ' +
+      (playerWon ? "is-win" : "is-loss") +
+      '">' +
       buildScoreTable(own, player.riotID) +
       "</div>" +
-      '<div class="team-block enemy">' +
-      '<h3 class="team-heading">Enemy Team</h3>' +
+      '<div class="team-block enemy ' +
+      (playerWon ? "is-loss" : "is-win") +
+      '">' +
       buildScoreTable(enemy, player.riotID) +
       "</div>" +
       '<p class="rank-note" data-rank-note hidden></p>'
@@ -1000,14 +1831,20 @@
       dataContainer.innerHTML = html.join("");
     }
 
-    renderProfile(state.riotID, state.cards.length);
+    renderProfile(state.riotID);
     refreshAverages();
+    refreshRankCard();
     return html.length;
+  }
+
+  function backToTopButton() {
+    return '<button class="btn back-to-top-btn" type="button" data-action="back-to-top">Back to top</button>';
   }
 
   function renderShowMore() {
     showMoreDiv.innerHTML =
-      '<button id="showMoreButtonTag" class="btn btn-ghost" type="button">Show more</button>';
+      '<button id="showMoreButtonTag" class="btn btn-ghost" type="button">Show more</button>' +
+      backToTopButton();
   }
 
   /* ------------------------------------------------ lazy ranks / rune pages */
@@ -1144,8 +1981,25 @@
     const token = ++state.searchToken;
     state.riotID = name;
     state.cards = [];
+    state.rankData = null;
+    state.liveGame = null;
+    state.liveOpen = false;
+    state.liveRanksLoaded = false;
+    state.liveRanksLoading = false;
+    state.liveDetailsLoaded = false;
+    state.liveDetailsLoading = false;
+    stopLiveTimer();
 
-    setStatus("Searching for summoner…");
+    if (window.MTrackURL) {
+      if (window.__mtrackSkipPush) {
+        window.__mtrackSkipPush = false;
+      } else {
+        window.MTrackURL.pushProfile(regionSelect.value, name);
+      }
+    }
+    document.title = name + " — M-Track";
+
+    setStatus("Searching for summoner", "loading");
     setBusy(true);
     clearResults();
     showSkeletons();
@@ -1161,10 +2015,16 @@
       }
 
       state.riotID = data.riotID || name;
+      if (window.MTrackURL) {
+        window.MTrackURL.replaceProfile(regionSelect.value, state.riotID);
+      }
+      document.title = state.riotID + " — M-Track";
 
       if (!Array.isArray(data.gameData) || data.gameData.length === 0) {
+        renderProfile(state.riotID);
         showEmpty("No recent Ranked Solo/Duo matches were returned for this player.");
         setStatus("");
+        checkLiveGame(state.riotID, token, false);
         return;
       }
 
@@ -1174,6 +2034,7 @@
       }
       setStatus("");
       rankSearch(state.riotID, token);
+      checkLiveGame(state.riotID, token, false);
     } catch (error) {
       if (token !== state.searchToken) {
         return;
@@ -1188,7 +2049,7 @@
   }
 
   async function showMore() {
-    const button = showMoreDiv.querySelector("button");
+    const button = showMoreDiv.querySelector("#showMoreButtonTag");
     const name = state.riotID || nameInput.value.trim();
 
     if (!button || button.disabled || !name) {
@@ -1217,7 +2078,8 @@
       const rendered = renderMatches(data, true);
 
       if (rendered === 0) {
-        showMoreDiv.innerHTML = '<span class="muted">No more games.</span>';
+        showMoreDiv.innerHTML =
+          '<span class="muted">No more games.</span>' + backToTopButton();
       } else {
         renderShowMore();
       }
@@ -1271,6 +2133,7 @@
       }
       setStatus("Updated.", "ok");
       rankSearch(name, token);
+      checkLiveGame(name, token, true);
     } catch (error) {
       if (token !== state.searchToken) {
         return;
@@ -1320,6 +2183,9 @@
   dataContainer.addEventListener("click", function (event) {
     const playerLink = event.target.closest(".player-link");
     if (playerLink) {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
+        return;
+      }
       const riotID = playerLink.getAttribute("data-riot-id");
       if (riotID) {
         event.preventDefault();
@@ -1346,7 +2212,11 @@
   });
 
   showMoreDiv.addEventListener("click", function (event) {
-    if (event.target.closest("button")) {
+    if (event.target.closest('[data-action="back-to-top"]')) {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      return;
+    }
+    if (event.target.closest("#showMoreButtonTag")) {
       showMore();
     }
   });
@@ -1354,6 +2224,31 @@
   profileContainer.addEventListener("click", function (event) {
     if (event.target.closest('[data-action="update"]')) {
       updateData();
+      return;
+    }
+    if (event.target.closest('[data-action="toggle-live"]')) {
+      state.liveOpen = !state.liveOpen;
+      renderProfile(state.riotID);
+      renderLiveGame();
     }
   });
+
+  if (liveContainer) {
+    liveContainer.addEventListener("click", function (event) {
+      const playerLink = event.target.closest(".player-link");
+      if (playerLink) {
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
+          return;
+        }
+        const riotID = playerLink.getAttribute("data-riot-id");
+        if (riotID) {
+          event.preventDefault();
+          event.stopPropagation();
+          nameInput.value = riotID;
+          summonerSearch();
+          window.scrollTo({ top: 0, behavior: "smooth" });
+        }
+      }
+    });
+  }
 })();
