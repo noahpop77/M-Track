@@ -1845,6 +1845,20 @@ main.shell {
   border: 1px solid var(--border-subtle);
 }
 
+.ban-col,
+.ban-cell {
+  width: 44px;
+  text-align: center;
+}
+
+.ban-cell .ban-champ {
+  --s: 24px;
+  margin-inline: auto;
+  border-radius: 2px;
+  border: 1px solid var(--border-subtle);
+  filter: grayscale(0.35);
+}
+
 /* Rune art is transparent; do not paint a translucent tile behind it. */
 .sprite.rune:not(.sprite-empty),
 .sprite.runecat:not(.sprite-empty) {

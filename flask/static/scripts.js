@@ -1731,8 +1731,13 @@
           '<td><span class="item-cell">' +
           itemSprites(member) +
           "</span></td>" +
+          '<td class="ban-cell">' +
+          (member.ban
+            ? sprite("champ", member.ban, "ban-champ")
+            : '<span class="muted">—</span>') +
+          "</td>" +
           "</tr>" +
-          '<tr class="rune-page-row" hidden><td colspan="7">' +
+          '<tr class="rune-page-row" hidden><td colspan="8">' +
           runePageHtml(member.runePage) +
           "</td></tr>"
         );
@@ -1750,6 +1755,7 @@
       '<th scope="col">CS</th>' +
       '<th scope="col">Runes</th>' +
       '<th scope="col">Items</th>' +
+      '<th scope="col" class="ban-col">Ban</th>' +
       "</tr></thead>" +
       "<tbody>" +
       rows +
@@ -1921,10 +1927,14 @@
       return;
     }
 
-    const needsRunes = record.participants.some(function (participant) {
-      return participant && participant.puuid && !participant.runePage;
+    const needsBackfill = record.participants.some(function (participant) {
+      return (
+        participant &&
+        participant.puuid &&
+        (!participant.runePage || !Object.prototype.hasOwnProperty.call(participant, "ban"))
+      );
     });
-    if (!needsRunes) {
+    if (!needsBackfill) {
       record.runesLoaded = true;
       return;
     }
@@ -1936,12 +1946,23 @@
         regionSelect: regionSelect.value,
       });
       const pages = (data && data.runePages) || {};
+      const bans = (data && data.bans) || {};
       let changed = false;
 
       state.cards.forEach(function (card) {
         (card.participants || []).forEach(function (participant) {
-          if (participant && participant.puuid && pages[participant.puuid]) {
+          if (!participant || !participant.puuid) {
+            return;
+          }
+          if (pages[participant.puuid] && !participant.runePage) {
             participant.runePage = pages[participant.puuid];
+            changed = true;
+          }
+          if (
+            Object.prototype.hasOwnProperty.call(bans, participant.puuid) &&
+            !Object.prototype.hasOwnProperty.call(participant, "ban")
+          ) {
+            participant.ban = bans[participant.puuid];
             changed = true;
           }
         });

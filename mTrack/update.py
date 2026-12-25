@@ -755,10 +755,54 @@ def fetchMatchById(matchID, region, RIOTAPIKEY):
     return matchData if isinstance(matchData, dict) else None
 
 
-def updateMatchRunePages(gameID, runePagesByPuuid):
-    """Persist backfilled rune pages so each match is only fetched once."""
-    if not gameID or not runePagesByPuuid:
+def extractParticipantBans(matchJson, champMap=None):
+    """Map each team's bans (ordered by pickTurn) to its participant PUUIDs.
+
+    Note: Riot Match-V5 attaches bans per team rather than by puuid, so each
+    team's sorted pickTurn bans are paired 1:1 with that team's participants.
+    """
+    if not isinstance(matchJson, dict):
+        return {}
+    info = matchJson.get('info') or {}
+    teams = info.get('teams') or []
+    participants = info.get('participants') or []
+    if not teams or not participants:
+        return {}
+
+    champMap = champMap or loadChampIdMap()
+    playersByTeam = {}
+    for p in participants:
+        if not isinstance(p, dict):
+            continue
+        teamId = p.get('teamId')
+        puuid = p.get('puuid')
+        if teamId is not None and puuid:
+            playersByTeam.setdefault(teamId, []).append(puuid)
+
+    bansByPuuid = {}
+    for team in teams:
+        if not isinstance(team, dict):
+            continue
+        teamId = team.get('teamId')
+        teamPlayers = playersByTeam.get(teamId) or []
+        rawBans = [b for b in (team.get('bans') or []) if isinstance(b, dict)]
+        rawBans.sort(key=lambda b: b.get('pickTurn', 0))
+        for idx, puuid in enumerate(teamPlayers):
+            if idx < len(rawBans):
+                champId = rawBans[idx].get('championId')
+                bansByPuuid[puuid] = champMap.get(str(champId), "") if champId and champId != -1 else ""
+            else:
+                bansByPuuid[puuid] = ""
+    return bansByPuuid
+
+
+def updateMatchRunePages(gameID, runePagesByPuuid, bansByPuuid=None):
+    """Persist backfilled rune pages (and bans) so each match is only fetched once."""
+    if not gameID or (not runePagesByPuuid and not bansByPuuid):
         return 0
+
+    bansByPuuid = bansByPuuid or {}
+    runePagesByPuuid = runePagesByPuuid or {}
 
     connection = None
     cursor = None
@@ -803,6 +847,10 @@ def updateMatchRunePages(gameID, runePagesByPuuid):
                 if puuid in runePagesByPuuid:
                     participant['puuid'] = puuid
                     participant['runePage'] = runePagesByPuuid[puuid]
+                    changed = True
+                if puuid in bansByPuuid:
+                    participant['puuid'] = puuid
+                    participant['ban'] = bansByPuuid[puuid]
                     changed = True
 
             if changed:
@@ -971,10 +1019,12 @@ def mtrack(riotID, puuid, region, APIKEY, reqCount, startPosition=0):
                 },
                 'matchData' : []
             }
+            bansByPuuid = extractParticipantBans(i)
             for participant in i['info']['participants']:
+                puuid = participant.get('puuid', '')
                 newEntry = {
                     "riotID": f'{participant["riotIdGameName"]}#{participant["riotIdTagline"]}',
-                    "puuid": participant.get('puuid', ''),
+                    "puuid": puuid,
                     "playerTeamID": participant['teamId'],
                     "Champ": participant['championName'],
                     "kills": participant['kills'],
@@ -997,6 +1047,7 @@ def mtrack(riotID, puuid, region, APIKEY, reqCount, startPosition=0):
                     "keystone": translateItemCodesToNames(runeIcons, str(participant['perks']['styles'][0]['selections'][0]['perk'])),
                     "secondaryRune": translateItemCodesToNames(runeIcons, str(participant['perks']['styles'][1]['style'])),
                     "runePage": buildRunePage(participant.get('perks')),
+                    "ban": bansByPuuid.get(puuid, ""),
                 }
                 
                 history['matchData'].append(newEntry)
@@ -1068,10 +1119,12 @@ def injectMatchJsonIntoDatabase(matchData):
             'matchData' : []
         }
         
+        bansByPuuid = extractParticipantBans(matchData)
         for participant in matchData['info']['participants']:
+            puuid = participant.get('puuid', '')
             newEntry = {
                 "riotID": f'{participant["riotIdGameName"]}#{participant["riotIdTagline"]}',
-                "puuid": participant.get('puuid', ''),
+                "puuid": puuid,
                 "playerTeamID": participant['teamId'],
                 "Champ": participant['championName'],
                 "kills": participant['kills'],
@@ -1094,6 +1147,7 @@ def injectMatchJsonIntoDatabase(matchData):
                 "keystone": translateItemCodesToNames(runeIcons, str(participant['perks']['styles'][0]['selections'][0]['perk'])),
                 "secondaryRune": translateItemCodesToNames(runeIcons, str(participant['perks']['styles'][1]['style'])),
                 "runePage": buildRunePage(participant.get('perks')),
+                "ban": bansByPuuid.get(puuid, ""),
             }
             
             history['matchData'].append(newEntry)

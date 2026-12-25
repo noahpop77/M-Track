@@ -846,11 +846,12 @@ def getMatchRunes():
         if puuid and page:
             runePages[puuid] = page
 
-    if not runePages:
+    bansByPuuid = extractParticipantBans(match)
+    if not runePages and not bansByPuuid:
         return jsonify({"error": "No rune page data was found for this match."}), 404
 
-    updateMatchRunePages(gameID, runePages)
-    return jsonify({"runePages": runePages})
+    updateMatchRunePages(gameID, runePages, bansByPuuid)
+    return jsonify({"runePages": runePages, "bans": bansByPuuid})
 
 
 @app.route('/getLiveGame', methods=['POST'])
