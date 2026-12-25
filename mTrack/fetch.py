@@ -32,7 +32,7 @@ def fetchGameIDsFromDB(riotID):
 
         # Execute the SQL query to retrieve the last 20 rows from matchHistory
         query = sql.SQL(
-            'SELECT "gameID" FROM "matchHistory" WHERE "riotID" = %s'
+            'SELECT DISTINCT "gameID" FROM "matchHistory" WHERE LOWER("riotID") = LOWER(%s)'
         )
 
         cursor.execute(query, (riotID,))
@@ -72,7 +72,7 @@ def fetchFromRiotIDDB(riotID):
 
         # Execute the SQL query to retrieve the puuid
         query = sql.SQL(
-            'SELECT "puuid" FROM "riotIDData" WHERE "riotID" = %s'
+            'SELECT "puuid" FROM "riotIDData" WHERE LOWER("riotID") = LOWER(%s) LIMIT 1'
         )
 
         cursor.execute(query, (riotID,))
@@ -113,7 +113,12 @@ def fetchFromMatchHistoryDB(riotID, numberOfRecords, recordOffset=0):
         # Execute the SQL query to retrieve match history records
         query = sql.SQL(
             'SELECT "gameID", "gameVer", "gameDurationMinutes", "gameCreationTimestamp", "gameEndTimestamp", "gameDate", '
-            '"participants", "matchData" FROM "matchHistory" WHERE "riotID" = %s ORDER BY "gameID" DESC LIMIT %s OFFSET %s'
+            '"participants", "matchData" FROM ('
+            'SELECT DISTINCT ON ("gameID") '
+            '"gameID", "gameVer", "gameDurationMinutes", "gameCreationTimestamp", "gameEndTimestamp", "gameDate", '
+            '"participants", "matchData" '
+            'FROM "matchHistory" WHERE LOWER("riotID") = LOWER(%s) ORDER BY "gameID" DESC'
+            ') AS dedup ORDER BY "gameID" DESC LIMIT %s OFFSET %s'
         )
 
         cursor.execute(query, (riotID, numberOfRecords, recordOffset))

@@ -442,15 +442,21 @@ def insertDatabaseRiotID(riotID, riotIDPuuid):
             cursor = connection.cursor()
 
             try:
-                query = (
-                    'INSERT INTO "riotIDData" '
-                    '("riotID", "puuid") '
-                    'VALUES '
-                    '(%s, %s) '
-                    'ON CONFLICT ("riotID") DO NOTHING;'
+                # Avoid creating duplicate rows that only differ in casing.
+                cursor.execute(
+                    'SELECT 1 FROM "riotIDData" WHERE LOWER("riotID") = LOWER(%s) LIMIT 1',
+                    (riotID,),
                 )
-                data = (riotID, riotIDPuuid)
-                cursor.execute(query, data)
+                if cursor.fetchone() is None:
+                    query = (
+                        'INSERT INTO "riotIDData" '
+                        '("riotID", "puuid") '
+                        'VALUES '
+                        '(%s, %s) '
+                        'ON CONFLICT ("riotID") DO NOTHING;'
+                    )
+                    data = (riotID, riotIDPuuid)
+                    cursor.execute(query, data)
 
             except IndexError:
                 pass
@@ -493,6 +499,14 @@ def insertDatabaseMatchHistory(matchHistoryGames):
                         matchDataList = json.dumps(game['matchData'])
                     except:
                         return None
+                    # Skip if this game is already stored for the player under any casing.
+                    cursor.execute(
+                        'SELECT 1 FROM "matchHistory" WHERE "gameID" = %s AND LOWER("riotID") = LOWER(%s) LIMIT 1',
+                        (game['gamedata']['gameID'], game['gamedata']['riotID']),
+                    )
+                    if cursor.fetchone() is not None:
+                        continue
+
                     query = (
                         'INSERT INTO "matchHistory" '
                         '("gameID", "gameVer", "riotID", "gameDurationMinutes", "gameCreationTimestamp", "gameEndTimestamp", "queueType", "gameDate", "participants", "matchData") '

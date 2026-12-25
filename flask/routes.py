@@ -75,11 +75,12 @@ def _envInt(name, default):
         return default
 
 
-RL_HEAVY_PER_MIN = _envInt("MTRACK_RL_HEAVY_PER_MIN", 10)
-RL_LIGHT_PER_MIN = _envInt("MTRACK_RL_LIGHT_PER_MIN", 30)
-REFRESH_COOLDOWN_SEC = _envInt("MTRACK_REFRESH_COOLDOWN_SEC", 45)
-LIVE_FORCE_COOLDOWN_SEC = 15
-GLOBAL_RIOT_BUDGET_2M = _envInt("MTRACK_GLOBAL_RIOT_BUDGET_2M", 90)
+RL_HEAVY_PER_MIN = _envInt("MTRACK_RL_HEAVY_PER_MIN", 30)
+RL_LIGHT_PER_MIN = _envInt("MTRACK_RL_LIGHT_PER_MIN", 90)
+REFRESH_COOLDOWN_SEC = _envInt("MTRACK_REFRESH_COOLDOWN_SEC", 20)
+LIVE_FORCE_COOLDOWN_SEC = 10
+GLOBAL_RIOT_BUDGET_2M = _envInt("MTRACK_GLOBAL_RIOT_BUDGET_2M", 180)
+ENRICH_RIOT_BUDGET_2M = _envInt("MTRACK_ENRICH_RIOT_BUDGET_2M", 80)
 
 
 class SlidingWindowLimiter:
@@ -151,6 +152,7 @@ class CooldownTracker:
 _heavyLimiter = SlidingWindowLimiter(RL_HEAVY_PER_MIN, 60)
 _lightLimiter = SlidingWindowLimiter(RL_LIGHT_PER_MIN, 60)
 _globalBudget = SlidingWindowLimiter(GLOBAL_RIOT_BUDGET_2M, 120)
+_enrichBudget = SlidingWindowLimiter(ENRICH_RIOT_BUDGET_2M, 120)
 _refreshCooldown = CooldownTracker(REFRESH_COOLDOWN_SEC)
 _liveForceCooldown = CooldownTracker(LIVE_FORCE_COOLDOWN_SEC)
 
@@ -184,6 +186,10 @@ def enforceIpLimit(bucketName, heavy=False):
 
 def consumeGlobalBudget(cost=1):
     return _globalBudget.checkAndConsume("global", cost)
+
+
+def consumeEnrichBudget(cost=1):
+    return _enrichBudget.checkAndConsume("enrich", cost)
 
 # Shared request validation so a malformed body returns 400 instead of a 500.
 def getRequestJSON(requiredKeys):
@@ -421,7 +427,7 @@ def showMore():
     
     
     if len(gameData) < 1:
-        allowed, retryAfter = consumeGlobalBudget(21)
+        allowed, retryAfter = consumeGlobalBudget(5)
         if not allowed:
             return rateLimitResponse(
                 f"Riot API budget temporarily busy — try again in {retryAfter}s.",
@@ -507,7 +513,7 @@ def summonerSearch():
 
     # If there is no pre-existing data it will run mtrack(get new data) and then pull it from the database
     if len(gameData) < 1:
-        allowed, retryAfter = consumeGlobalBudget(21)
+        allowed, retryAfter = consumeGlobalBudget(5)
         if not allowed:
             return rateLimitResponse(
                 f"Riot API budget temporarily busy — try again in {retryAfter}s.",
@@ -593,7 +599,7 @@ def getHistory():
             retryAfter,
         )
 
-    allowed, retryAfter = consumeGlobalBudget(22)
+    allowed, retryAfter = consumeGlobalBudget(6)
     if not allowed:
         return rateLimitResponse(
             f"Riot API budget temporarily busy — try again in {retryAfter}s.",
@@ -776,7 +782,7 @@ def getLobbyRanks():
             riotID = player["riotID"]
 
             if not puuid:
-                allowed, _ = consumeGlobalBudget(1)
+                allowed, _ = consumeEnrichBudget(1)
                 if not allowed:
                     rateLimited = True
                     break
@@ -789,7 +795,7 @@ def getLobbyRanks():
                 insertDatabaseRiotID(riotID, puuid)
                 player["puuid"] = puuid
 
-            allowed, _ = consumeGlobalBudget(1)
+            allowed, _ = consumeEnrichBudget(1)
             if not allowed:
                 rateLimited = True
                 break
@@ -1020,7 +1026,7 @@ def getLiveDetails():
             if isinstance(cachedLevel, int):
                 entry["summonerLevel"] = cachedLevel
             else:
-                allowed, _ = consumeGlobalBudget(1)
+                allowed, _ = consumeEnrichBudget(1)
                 if not allowed:
                     rateLimited = True
                 else:
@@ -1035,7 +1041,7 @@ def getLiveDetails():
             if isinstance(cachedMastery, dict):
                 entry["mastery"] = cachedMastery
             else:
-                allowed, _ = consumeGlobalBudget(1)
+                allowed, _ = consumeEnrichBudget(1)
                 if not allowed:
                     rateLimited = True
                 else:
