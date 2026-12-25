@@ -1731,20 +1731,36 @@
           '<td><span class="item-cell">' +
           itemSprites(member) +
           "</span></td>" +
-          '<td class="ban-cell">' +
-          (member.ban
-            ? sprite("champ", member.ban, "ban-champ")
-            : '<span class="muted">—</span>') +
-          "</td>" +
           "</tr>" +
-          '<tr class="rune-page-row" hidden><td colspan="8">' +
+          '<tr class="rune-page-row" hidden><td colspan="7">' +
           runePageHtml(member.runePage) +
           "</td></tr>"
         );
       })
       .join("");
 
+    const hasBanField = team.some(function (member) {
+      return member && Object.prototype.hasOwnProperty.call(member, "ban");
+    });
+    const banSlots = team
+      .map(function (member) {
+        if (member && member.ban) {
+          return sprite("champ", member.ban, "ban-champ");
+        }
+        return '<span class="ban-empty" aria-hidden="true">—</span>';
+      })
+      .join("");
+    const banPanel = hasBanField
+      ? '<aside class="team-bans-panel" aria-label="Team bans">' +
+        '<div class="team-bans-head">Bans</div>' +
+        '<div class="team-bans-list">' +
+        banSlots +
+        "</div>" +
+        "</aside>"
+      : "";
+
     return (
+      '<div class="team-with-bans">' +
       '<div class="table-scroll">' +
       '<table class="score-table">' +
       "<thead><tr>" +
@@ -1755,12 +1771,13 @@
       '<th scope="col">CS</th>' +
       '<th scope="col">Runes</th>' +
       '<th scope="col">Items</th>' +
-      '<th scope="col" class="ban-col">Ban</th>' +
       "</tr></thead>" +
       "<tbody>" +
       rows +
       "</tbody>" +
       "</table>" +
+      "</div>" +
+      banPanel +
       "</div>"
     );
   }

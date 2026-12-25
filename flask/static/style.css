@@ -1845,18 +1845,115 @@ main.shell {
   border: 1px solid var(--border-subtle);
 }
 
-.ban-col,
-.ban-cell {
-  width: 44px;
+.team-with-bans {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.team-with-bans > .table-scroll {
+  flex: 1;
+  min-width: 0;
+}
+
+.team-bans-panel {
+  flex: 0 0 56px;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  background: var(--surface-recessed);
+}
+
+.team-block.is-win .team-bans-panel {
+  border-color: rgba(134, 239, 172, 0.28);
+}
+
+.team-block.is-loss .team-bans-panel {
+  border-color: rgba(253, 164, 175, 0.28);
+}
+
+.team-bans-head {
+  padding: 8px 4px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: rgba(183, 148, 246, 0.14);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
   text-align: center;
 }
 
-.ban-cell .ban-champ {
-  --s: 24px;
-  margin-inline: auto;
+.team-block.is-win .team-bans-head {
+  background: rgba(134, 239, 172, 0.18);
+  border-bottom-color: rgba(134, 239, 172, 0.35);
+  color: var(--win);
+}
+
+.team-block.is-loss .team-bans-head {
+  background: rgba(253, 164, 175, 0.18);
+  border-bottom-color: rgba(253, 164, 175, 0.35);
+  color: var(--loss);
+}
+
+.team-bans-list {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-evenly;
+  gap: 14px;
+  padding: 12px 6px;
+}
+
+.team-bans-list .ban-champ {
+  --s: 26px;
   border-radius: 2px;
   border: 1px solid var(--border-subtle);
   filter: grayscale(0.35);
+}
+
+.ban-empty {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  color: var(--muted-2);
+  font-size: 11px;
+}
+
+@media (max-width: 680px) {
+  .team-with-bans {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .team-bans-panel {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+  }
+
+  .team-bans-head {
+    border-bottom: 0;
+    border-right: 1px solid var(--border-subtle);
+    padding: 8px 10px;
+  }
+
+  .team-block.is-win .team-bans-head {
+    border-bottom: 0;
+    border-right-color: rgba(134, 239, 172, 0.35);
+  }
+
+  .team-block.is-loss .team-bans-head {
+    border-bottom: 0;
+    border-right-color: rgba(253, 164, 175, 0.35);
+  }
+
+  .team-bans-list {
+    flex-direction: row;
+    gap: 8px;
+    padding: 6px 10px;
+  }
 }
 
 /* Rune art is transparent; do not paint a translucent tile behind it. */
